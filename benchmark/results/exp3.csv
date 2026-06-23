@@ -1,0 +1,3 @@
+method,mean_ms,p95_ms,round_trips
+Application-side,1.431,1.547,2
+Compute-in-Cache,0.715,0.797,1

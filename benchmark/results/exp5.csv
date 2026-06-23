@@ -1,0 +1,3 @@
+strategy,requests,misses,db_queries,p95_ms
+Reactive cache-aside,1500,257,257,9.73
+Predictive warm-up,1500,0,0,0.68

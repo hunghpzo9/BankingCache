@@ -1,0 +1,3 @@
+mode,requests,keys,db_queries
+Direct (no breaker),600,50,600
+Circuit breaker + Gutter,600,50,71

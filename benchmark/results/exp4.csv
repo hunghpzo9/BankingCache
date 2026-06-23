@@ -1,0 +1,3 @@
+scheme,rounds,stale_states
+Naive last-writer-wins,400,400
+Version-guarded atomic,400,0

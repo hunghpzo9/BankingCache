@@ -1,0 +1,98 @@
+syntax = "proto3";
+
+package banking.cache.v1;
+
+option java_package         = "com.banking.cache.grpc.proto";
+option java_outer_classname = "CacheSidecarProto";
+option java_multiple_files  = true;
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  Cache Sidecar Service
+//  Giao tiếp giữa Banking Service và Sidecar qua Unix Domain Socket (localhost)
+// ─────────────────────────────────────────────────────────────────────────────
+service CacheSidecar {
+
+  // 3-tier read: L1 → L2 → DB
+  rpc GetBalance (GetBalanceRequest)  returns (GetBalanceResponse);
+
+  // Compute-in-Cache: tính available balance trong Redis (1 round-trip)
+  rpc ComputeBalance (ComputeBalanceRequest) returns (ComputeBalanceResponse);
+
+  // Version-guarded write
+  rpc UpdateBalance (UpdateBalanceRequest) returns (UpdateBalanceResponse);
+
+  // Invalidate L1 + L2 (dùng khi CDC event tới)
+  rpc Invalidate (InvalidateRequest) returns (InvalidateResponse);
+
+  // Batch get nhiều account cùng lúc (pipeline Redis)
+  rpc BatchGetBalance (BatchGetBalanceRequest) returns (BatchGetBalanceResponse);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  Messages
+// ─────────────────────────────────────────────────────────────────────────────
+
+message GetBalanceRequest {
+  string account_id        = 1;
+  // STRONG | BOUNDED_STALE | EVENTUAL  (default: BOUNDED_STALE)
+  string consistency_tier  = 2;
+}
+
+message GetBalanceResponse {
+  AccountBalance balance    = 1;
+  string         source     = 2;  // L1_HIT | L2_HIT | DB_HIT | GUTTER_HIT
+  int64          latency_ms = 3;
+  string         cache_key  = 4;
+}
+
+message ComputeBalanceRequest {
+  string account_id = 1;
+}
+
+message ComputeBalanceResponse {
+  AccountBalance balance    = 1;
+  int64          latency_ms = 2;
+}
+
+message UpdateBalanceRequest {
+  string account_id = 1;
+  string posted     = 2;   // BigDecimal as string (tránh float precision)
+  string pending    = 3;
+  int64  version    = 4;   // optimistic lock version
+}
+
+message UpdateBalanceResponse {
+  bool   success  = 1;
+  string message  = 2;    // "updated" | "version_conflict"
+  int64  version  = 3;    // new version sau khi update
+}
+
+message InvalidateRequest {
+  string account_id = 1;
+}
+
+message InvalidateResponse {
+  bool success = 1;
+}
+
+message BatchGetBalanceRequest {
+  repeated string account_ids = 1;
+  string consistency_tier     = 2;
+}
+
+message BatchGetBalanceResponse {
+  repeated GetBalanceResponse results = 1;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  Shared types
+// ─────────────────────────────────────────────────────────────────────────────
+
+message AccountBalance {
+  string account_id = 1;
+  string posted     = 2;
+  string pending    = 3;
+  string available  = 4;
+  int64  version    = 5;
+  string updated_at = 6;
+}

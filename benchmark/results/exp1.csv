@@ -1,0 +1,4 @@
+architecture,p50_ms,p95_ms,p99_ms,throughput_rps,hit_rate_pct,db_queries
+DB-only,8.008,11.284,12.464,3997,0.0,6000
+Redis-only,0.614,9.493,11.542,16954,83.9,967
+Multi-layer(L1+Redis),0.001,9.587,11.758,22432,78.7,974

@@ -1,0 +1,32 @@
+spring:
+  data:
+    redis:
+      host: localhost
+      port: 6379
+      password:
+
+app:
+  redis:
+    cluster:
+      enabled: true
+      password: Redis@2024
+      nodes:
+        - 192.168.56.10:8021
+        - 192.168.56.10:8022
+        - 192.168.56.10:8023
+        - 192.168.56.11:8021
+        - 192.168.56.11:8022
+        - 192.168.56.11:8023
+        - 192.168.56.12:8021
+        - 192.168.56.12:8022
+        - 192.168.56.12:8023
+logging:
+  level:
+    root: INFO
+    com.banking.cache: DEBUG
+    org.springframework.data.redis: INFO
+    io.lettuce: INFO
+server:
+  undertow:
+    threads:
+      worker: 200

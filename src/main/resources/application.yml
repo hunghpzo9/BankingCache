@@ -1,0 +1,121 @@
+spring:
+  application:
+    name: banking-cache
+
+  # --- Startup optimization: lazy init tất cả beans ---
+  main:
+    lazy-initialization: false
+    banner-mode: off               # tắt banner → nhanh hơn ~50ms
+
+  # --- Redis ---
+  data:
+    redis:
+      # Standalone (dev) - đổi thành cluster khi production
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      timeout: 2000ms              # connect timeout
+      lettuce:
+        pool:
+          max-active: 16
+          max-idle: 8
+          min-idle: 2
+          max-wait: 1000ms
+        # Shutdown timeout ngắn → stop nhanh
+        shutdown-timeout: 200ms
+# Redis Cluster
+app:
+  redis:
+    cluster:
+      enabled: true
+      password: Redis@2024
+      nodes:
+        - 192.168.56.10:8021
+        - 192.168.56.10:8022
+        - 192.168.56.10:8023
+        - 192.168.56.11:8021
+        - 192.168.56.11:8022
+        - 192.168.56.11:8023
+        - 192.168.56.12:8021
+        - 192.168.56.12:8022
+        - 192.168.56.12:8023
+      timeout: 2000ms
+
+    fallback:
+      host: localhost
+      port: 6379
+      password:
+      timeout: 2000ms
+
+  # --- Cache: Caffeine L1 ---
+  cache:
+    type: caffeine
+    caffeine:
+      # W-TinyLFU, max 5000 entries, TTL 30s, stats tracking
+      spec: maximumSize=5000,expireAfterWrite=30s,recordStats
+
+  # --- Thread pool: Virtual threads (Java 21 Loom) ---
+  threads:
+    virtual:
+      enabled: true
+
+# --- Server: Undertow ---
+server:
+  port: ${SERVER_PORT:8080}
+  undertow:
+    threads:
+      io: 2                        # IO threads = 2 × CPU cores (Undertow default)
+      worker: 20
+    buffer-size: 1024
+    direct-buffers: true
+
+# --- Actuator & Prometheus ---
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics,caches
+  endpoint:
+    health:
+      show-details: always
+  metrics:
+    export:
+      prometheus:
+        enabled: true
+    tags:
+      application: ${spring.application.name}
+
+# --- Resilience4j Circuit Breaker ---
+resilience4j:
+  circuitbreaker:
+    instances:
+      redis-cb:
+        # Sau 5 lỗi trong 10 req → OPEN, thử lại sau 10s
+        sliding-window-type: count-based
+        sliding-window-size: 10
+        failure-rate-threshold: 50
+        wait-duration-in-open-state: 10s
+        permitted-number-of-calls-in-half-open-state: 3
+        register-health-indicator: true
+        # Chỉ count timeout/connection error, bỏ qua business exceptions
+        record-exceptions:
+          - org.springframework.data.redis.RedisConnectionFailureException
+          - io.lettuce.core.RedisConnectionException
+          - java.util.concurrent.TimeoutException
+
+# --- Logging: giảm noise khi dev ---
+logging:
+  level:
+    root: WARN
+    com.banking.cache: INFO
+    org.springframework.data.redis: WARN
+    io.lettuce: WARN
+  pattern:
+    console: "%d{HH:mm:ss.SSS} [%thread] %-5level %logger{20} - %msg%n"
+
+# --- gRPC Server (port riêng, không chiếm HTTP port) ---
+grpc:
+  server:
+    port: 9090
+    security:
+      enabled: false   # plaintext khi dev, bật TLS khi production
