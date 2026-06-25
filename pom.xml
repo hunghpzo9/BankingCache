@@ -101,6 +101,13 @@
             <version>3.1.0.RELEASE</version>
         </dependency>
 
+        <!-- ── gRPC Client (sidecar gọi Origin Banking trên banking-service) ── -->
+        <dependency>
+            <groupId>net.devh</groupId>
+            <artifactId>grpc-client-spring-boot-starter</artifactId>
+            <version>3.1.0.RELEASE</version>
+        </dependency>
+
         <!-- ── gRPC core (version do BOM quản lý, KHÔNG ghi version) ── -->
         <dependency>
             <groupId>io.grpc</groupId>

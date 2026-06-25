@@ -23,6 +23,10 @@ spring:
           max-wait: 1000ms
         # Shutdown timeout ngắn → stop nhanh
         shutdown-timeout: 200ms
+# --- Origin (banking-service) - nguồn sự thật DB. Sidecar gọi khi miss/write. ---
+origin:
+  base-url: ${ORIGIN_BASE_URL:http://localhost:8081}
+
 # Redis Cluster
 app:
   redis:
@@ -119,3 +123,7 @@ grpc:
     port: 9090
     security:
       enabled: false   # plaintext khi dev, bật TLS khi production
+  client:
+    origin-banking:                       # sidecar gọi banking-service (DB) qua gRPC
+      address: "static://localhost:9091"
+      negotiation-type: plaintext

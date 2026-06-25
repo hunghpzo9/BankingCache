@@ -29,7 +29,7 @@ public class CacheConfig {
         CaffeineCacheManager manager = new CaffeineCacheManager();
         manager.setCaffeine(Caffeine.newBuilder()
                 .maximumSize(5000)
-                .expireAfterWrite(Duration.ofSeconds(30))
+                .expireAfterWrite(Duration.ofSeconds(3))
                 .recordStats());                     // bật stats cho Micrometer
         manager.setAsyncCacheMode(true);             // non-blocking với virtual threads
         return manager;

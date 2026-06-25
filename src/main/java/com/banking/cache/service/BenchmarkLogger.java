@@ -78,53 +78,34 @@ public class BenchmarkLogger {
         );
 
 
-        latencyMap.forEach(
-                (source, queue) -> {
+        latencyMap.forEach((source, queue) -> {
 
+            List<Long> list = new ArrayList<>(queue);
+            Collections.sort(list);
 
-                    List<Long> list =
-                            new ArrayList<>(queue);
+            String unit;
+             if (source.contains("DB")) {
+                unit = " ms";
+            } else {
+                unit = " us";
+            }
 
+            System.out.println(STR."====== \{source} ======");
+            System.out.println(STR."count = \{list.size()}");
 
-                    Collections.sort(list);
+            System.out.println(
+                    STR."p50 = \{percentile(list, 0.50)}\{unit}"
+            );
 
+            System.out.println(
+                    STR."p95 = \{percentile(list, 0.95)}\{unit}"
+            );
 
+            System.out.println(
+                    STR."p99 = \{percentile(list, 0.99)}\{unit}"
+            );
 
-                    System.out.println(
-                            "====== "
-                                    + source
-                                    + " ======"
-                    );
-
-
-                    System.out.println(
-                            "count = "
-                                    + list.size()
-                    );
-
-
-                    System.out.println(
-                            "p50 = "
-                                    + percentile(list,0.50)
-                                    + " us"
-                    );
-
-
-                    System.out.println(
-                            "p95 = "
-                                    + percentile(list,0.95)
-                                    + " us"
-                    );
-
-
-                    System.out.println(
-                            "p99 = "
-                                    + percentile(list,0.99)
-                                    + " us"
-                    );
-
-                }
-        );
+        });
     }
 
 

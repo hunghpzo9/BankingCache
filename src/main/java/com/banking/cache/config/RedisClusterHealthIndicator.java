@@ -35,7 +35,7 @@ public class RedisClusterHealthIndicator implements HealthIndicator {
         log.info("RedisClusterHealthIndicator CREATED");
     }
 
-    @Scheduled(fixedDelay = 5000)
+    @Scheduled(fixedDelay = 1000)
     public void checkCluster() {
 
         boolean newState;

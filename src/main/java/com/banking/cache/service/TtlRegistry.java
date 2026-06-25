@@ -14,7 +14,7 @@ import java.util.concurrent.ConcurrentHashMap;
 @Component
 public class TtlRegistry {
 
-    private static final int DEFAULT_TTL_SECONDS = 60;
+    private static final int DEFAULT_TTL_SECONDS = 600;
 
     private final ConcurrentHashMap<String, Integer> overrides = new ConcurrentHashMap<>();
 

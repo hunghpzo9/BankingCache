@@ -10,6 +10,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.cache.annotation.Cacheable;
@@ -42,6 +44,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 @Service
 @RequiredArgsConstructor
 public class CacheService {
+    private static final Logger log = LoggerFactory.getLogger(CacheService.class);
     @Qualifier("clusterRedisTemplate")
     private final RedisTemplate<String,Object> clusterRedisTemplate;
 
@@ -49,7 +52,7 @@ public class CacheService {
     private final RedisTemplate<String,Object> redisTemplate;
     private final RedisRoutingService  redisRoutingService;
     private final BenchmarkLogger benchmarkLogger;
-    private final CoreBankingStub  coreBanking;
+    private final OriginBankingClient coreBanking;
     private final L1CacheService l1CacheService;
     private final DistributedLockService         lockService;
     private final TtlRegistry                    ttlRegistry;
@@ -59,9 +62,11 @@ public class CacheService {
     private static final int   MAX_ATTEMPTS    = 20;
     private static final long  LOCK_TTL_MS = 10000;
     private static final long  BASE_BACKOFF_MS = 5;
-    private static final Duration REDIS_TTL = Duration.ofSeconds(60);
-    private static final double PER_BETA = 1.0; // tham số β điều chỉnh độ tích cực
+    private static final Duration REDIS_TTL = Duration.ofSeconds(5);
+    private static final double PER_BETA = 0.1; // tham số β điều chỉnh độ tích cực
     private static final AtomicInteger count =
+            new AtomicInteger();
+    private static final AtomicInteger countFetchDb =
             new AtomicInteger();
     private final ExecutorService refreshExecutor = Executors.newFixedThreadPool(
             Runtime.getRuntime().availableProcessors(),
@@ -113,6 +118,32 @@ public class CacheService {
             return 1
             """, Long.class);
 
+    // ── Lua script: Đồng bộ cache có bảo vệ phiên bản đơn điệu (monotonic) ───
+    //  Theo luận văn (mục "Các thao tác ghi"): so sánh phiên bản đến với phiên bản
+    //  đang lưu một cách NGUYÊN TỬ; chỉ chấp nhận ghi nếu phiên bản đến MỚI HƠN
+    //  HOẶC BẰNG (incoming >= stored). Mọi lần ghi sai thứ tự (stale) bị từ chối,
+    //  ngăn dữ liệu cũ ghi đè lên giá trị mới hơn.
+    private static final RedisScript<Long> MONOTONIC_GUARD_SCRIPT = RedisScript.of("""
+            local current  = tonumber(redis.call('HGET', KEYS[1], 'version') or '-1')
+            local incoming = tonumber(ARGV[1])
+            if incoming < current then return 0 end
+            redis.call('HMSET', KEYS[1],
+                'posted',     ARGV[2],
+                'pending',    ARGV[3],
+                'available',  ARGV[4],
+                'version',    tostring(incoming),
+                'updatedAt',  ARGV[5],
+                'dailySpent', ARGV[6],
+                'dailyLimit', ARGV[7],
+                'txnLimit',   ARGV[8],
+                'status',     ARGV[9])
+            redis.call('EXPIRE', KEYS[1], ARGV[10])
+            return 1
+            """, Long.class);
+
+    /** Kết quả của một thao tác ghi write-through. */
+    public record WriteOutcome(boolean dbConflict, boolean cacheApplied, AccountBalance balance) {}
+
     // ══════════════════════════════════════════════════════════════════════════
     //  PUBLIC API
     // ══════════════════════════════════════════════════════════════════════════
@@ -152,13 +183,12 @@ public class CacheService {
                     // Ta là người thắng → query DB
                     AccountBalance db = coreBanking.fetchBalance(accountId);
                     populateBothTiers(accountId, key, db);
-                    long latencyUs =  (System.nanoTime() - start) / 1000;
+                    long latencyMs =  (System.nanoTime() - start) / 1000000;
                     benchmarkLogger.log(
                             "DB_HIT_FALLBACK_RESULT_1",
                             accountId,
-                            latencyUs);
+                            latencyMs);
                     return entry(key, db, "DB_HIT_FALLBACK_RESULT_1", start);
-
                 } catch (Exception e) {
                     log.error("cache.db.error key={} attempt={}: {}", key, attempt, e.getMessage());
                     throw e;
@@ -200,11 +230,11 @@ public class CacheService {
         }
 
         AccountBalance fallback = coreBanking.fetchBalance(accountId);
-        long latencyUs =  (System.nanoTime() - start) / 1000;
+        long latencyMs =  (System.nanoTime() - start) / 1000000;
         benchmarkLogger.log(
                 "DB_HIT_FALLBACK_RESULT_2",
                 accountId,
-                latencyUs);
+                latencyMs);
         maybeTriggerEarlyRecompute(key, accountId);
         populateBothTiers(accountId, key, fallback);
         return entry(key, fallback, "DB_HIT_FALLBACK_RESULT_2", start);
@@ -222,7 +252,7 @@ public class CacheService {
         // L1 trước (rẻ nhất)
         AccountBalance l1 = l1CacheService.getFromL1(accountId);
         if (l1 != null) {
-            long latencyUs =  (System.nanoTime() - start) / 1000;
+            long latencyUs =  (System.nanoTime() - start) /1000;
             benchmarkLogger.log(
                     "L1_HIT_RESULT",
                     accountId,
@@ -255,7 +285,9 @@ public class CacheService {
      * càng gần hết hạn, và tăng nhanh hơn nếu lần fetch DB trước đó chậm.
      */
     private void maybeTriggerEarlyRecompute(String key, String accountId) {
-        Long ttlSeconds = redisTemplate.getExpire(key);
+        RedisTemplate<String,Object> redis =
+                redisRoutingService.current();
+        Long ttlSeconds = redis.getExpire(key);
         if (ttlSeconds == null || ttlSeconds < 0) return; // không có TTL hoặc key không tồn tại
 
         int totalTtl = ttlRegistry.getTtl(key);
@@ -264,26 +296,66 @@ public class CacheService {
         double ttlRemaining = ttlSeconds; // giây còn lại
         double u = ThreadLocalRandom.current().nextDouble(0.0001, 1.0); // tránh ln(0)
 
-        // score càng âm (sâu) khi ttlRemaining càng nhỏ và beta càng lớn
-        double delta = ttlRemaining * PER_BETA * Math.log(u); // ln(U) < 0
-        double score = System.currentTimeMillis() / 1000.0 - delta;
-        double expiresAtEpochSec = System.currentTimeMillis() / 1000.0 + ttlRemaining;
+        double now =
+                System.currentTimeMillis() / 1000.0;
+        double score =
+                now - ttlRemaining * PER_BETA * Math.log(u);
 
-        if (score >= expiresAtEpochSec) {
-            log.debug("PER triggered for key={} ttlRemaining={}s", key, ttlRemaining);
+        double expiresAt =
+                now + ttlRemaining;
+
+        if (score >= expiresAt) {
+            log.debug(
+                    "PER triggered key={} ttlRemaining={}s",
+                    key,
+                    ttlRemaining
+            );
             asyncRefresh(key, accountId);
         }
     }
 
-    /** Làm mới cache nền, không block fast path. */
+    /**
+     * Làm mới cache nền, không block fast path.
+     */
     private void asyncRefresh(String key, String accountId) {
         CompletableFuture.runAsync(() -> {
+            String lockToken =
+                    lockService.tryLockString(
+                            STR."\{key}:refresh",
+                            LOCK_TTL_MS
+                    );
+            // đã có request khác refresh
+            if (lockToken == null) {
+                log.debug(
+                        "Skip refresh because another refresh running key={}",
+                        key
+                );
+                return;
+            }
             try {
-                AccountBalance fresh = coreBanking.fetchBalance(accountId);
-                populateBothTiers(accountId, key, fresh);
-                log.debug("asyncRefresh completed for key={}", key);
+                AccountBalance fresh =
+                        coreBanking.fetchBalance(accountId);
+                populateBothTiers(
+                        accountId,
+                        key,
+                        fresh
+                );
+                log.debug(
+                        "asyncRefresh completed key={}",
+                        key
+                );
             } catch (Exception e) {
-                log.warn("asyncRefresh failed for key={}: {}", key, e.getMessage());
+
+                log.warn(
+                        "asyncRefresh failed key={}: {}",
+                        key,
+                        e.getMessage()
+                );
+
+            } finally {
+                lockService.unlock(
+                        key + ":refresh"
+                );
             }
         }, refreshExecutor);
     }
@@ -393,8 +465,9 @@ public class CacheService {
     @CircuitBreaker(name = "redis-cb", fallbackMethod = "writeFallback")
     public boolean updateBalance(String accountId, AccountBalance newBalance) {
         String key = KEY_PREFIX + accountId;
-
-        Long updated = clusterRedisTemplate.execute(VERSION_GUARD_SCRIPT,
+        RedisTemplate<String,Object> redis =
+                redisRoutingService.current();
+        Long updated = redis.execute(VERSION_GUARD_SCRIPT,
                 List.of(key),
                 String.valueOf(newBalance.getVersion()),
                 newBalance.getPosted().toPlainString(),
@@ -412,12 +485,90 @@ public class CacheService {
     }
 
     /**
+     * Thao tác GHI (write operation) theo đúng phương pháp mô tả trong luận văn
+     * (mục 2.2.1.1 - "Các thao tác ghi"):
+     *
+     *   Bước 1 (cache-aside): ghi xuống CƠ SỞ DỮ LIỆU TRƯỚC (nguồn sự thật),
+     *           kèm optimistic concurrency để chặn lost-update giữa các writer.
+     *   Bước 2: đồng bộ lớp cache bằng cập nhật NGUYÊN TỬ có bảo vệ phiên bản
+     *           (monotonic version guard qua Lua script): chỉ chấp nhận khi
+     *           version đến >= version đang lưu, nhờ đó một lần ghi sai thứ tự
+     *           (stale) không thể ghi đè giá trị mới hơn trong cache.
+     *   Bước 3: vô hiệu hóa L1 để lần đọc kế tiếp nạp lại bản mới nhất → giữ
+     *           L1/L2/DB nhất quán.
+     *
+     * @param expectedVersion version client đã đọc (base). Truyền &lt; 0 để upsert vô điều kiện.
+     */
+    @CircuitBreaker(name = "redis-cb", fallbackMethod = "writeThroughFallback")
+    public WriteOutcome writeThroughUpdate(String accountId,
+                                           AccountBalance update,
+                                           long expectedVersion) {
+        String key = KEY_PREFIX + accountId;
+
+        // ── Bước 1: ghi DB trước (cache-aside) + optimistic concurrency ───────
+        boolean[] conflict = { false };
+        AccountBalance persisted = coreBanking.applyWrite(accountId, update, expectedVersion, conflict);
+        if (conflict[0]) {
+            log.warn("write.db.conflict accountId={} expectedVersion={}", accountId, expectedVersion);
+            return new WriteOutcome(true, false, persisted);
+        }
+
+        // ── Bước 2: cập nhật cache nguyên tử có bảo vệ phiên bản (monotonic) ──
+        Long applied = redisRoutingService.current().execute(MONOTONIC_GUARD_SCRIPT,
+                List.of(key),
+                String.valueOf(persisted.getVersion()),
+                persisted.getPosted().toPlainString(),
+                persisted.getPending().toPlainString(),
+                persisted.getAvailable().toPlainString(),
+                Instant.now().toString(),
+                bd(persisted.getDailySpent()),
+                bd(persisted.getDailyLimit()),
+                bd(persisted.getTxnLimit()),
+                persisted.getStatus() != null ? persisted.getStatus() : "ACTIVE",
+                String.valueOf((int) REDIS_TTL.toSeconds()));
+
+        boolean cacheApplied = applied != null && applied == 1L;
+        if (!cacheApplied) {
+            // Cache đã có phiên bản mới hơn → từ chối ghi đè (đúng theo version guard).
+            log.warn("write.cache.stale-rejected accountId={} version={}",
+                    accountId, persisted.getVersion());
+        }
+
+        // ── Bước 3: đồng bộ L1 ────────────────────────────────────────────────
+        l1CacheService.evictL1(accountId);
+
+        log.info("write.through accountId={} newVersion={} cacheApplied={}",
+                accountId, persisted.getVersion(), cacheApplied);
+        return new WriteOutcome(false, cacheApplied, persisted);
+    }
+
+    private static String bd(BigDecimal v) {
+        return (v != null ? v : BigDecimal.ZERO).toPlainString();
+    }
+
+    /** Fallback khi Redis lỗi: DB đã được ghi ở Bước 1, chỉ mất đồng bộ cache. */
+    private WriteOutcome writeThroughFallback(String accountId, AccountBalance update,
+                                              long expectedVersion, Throwable t) {
+        log.error("write.through redis unavailable accountId={}: {}", accountId, t.getMessage());
+        l1CacheService.evictL1(accountId);   // tránh phục vụ L1 cũ
+        // Chuẩn hoá để tránh null khi serialize response
+        if (update.getPosted() == null)  update.setPosted(BigDecimal.ZERO);
+        if (update.getPending() == null) update.setPending(BigDecimal.ZERO);
+        if (update.getAvailable() == null)
+            update.setAvailable(update.getPosted().subtract(update.getPending()));
+        return new WriteOutcome(false, false, update);
+    }
+
+    /**
      * Xoá cache (cả L1 + L2) khi DB có thay đổi (CDC event).
      */
     @CacheEvict(value = "balances", key = "#accountId")
     public void invalidate(String accountId) {
         String key = KEY_PREFIX + accountId;
-        clusterRedisTemplate.delete(key);
+
+        RedisTemplate<String,Object> redis =
+                redisRoutingService.current();
+        redis.delete(key);
         log.info("Cache invalidated for accountId={}", accountId);
     }
 
@@ -480,41 +631,52 @@ public class CacheService {
                 .build();
     }
 
-    private void populateRedisOnly(String key, AccountBalance balance) {
-        // Lưu vào Redis dưới dạng Hash (thuận tiện cho CIC Lua script)
-        RedisTemplate<String,Object> redis =
-                redisRoutingService.current();
+    /**
+     * Ghi một bản ghi xuống L2 (Redis) có BẢO VỆ PHIÊN BẢN đơn điệu.
+     *
+     * Dùng chung cho mọi đường ghi cache, kể cả đường ĐỌC nạp lại từ DB. Lý do:
+     * một request đọc có thể lấy được một snapshot DB cũ rồi nạp ngược vào cache,
+     * ghi đè giá trị mới hơn mà một write đồng thời vừa cập nhật (race "stale-set"
+     * mô tả ở mục "Các thao tác ghi"). Việc đi qua {@link #MONOTONIC_GUARD_SCRIPT}
+     * bảo đảm chỉ chấp nhận khi version đến >= version đang lưu một cách nguyên tử.
+     *
+     * @return true nếu cache được cập nhật; false nếu bị từ chối vì đã có bản mới hơn.
+     */
+    private boolean writeRedisGuarded(String key, AccountBalance b, int ttlSeconds) {
+        if (ttlSeconds <= 0) ttlSeconds = (int) REDIS_TTL.toSeconds();
+        Long applied = redisRoutingService.current().execute(MONOTONIC_GUARD_SCRIPT,
+                List.of(key),
+                String.valueOf(b.getVersion()),
+                bd(b.getPosted()),
+                bd(b.getPending()),
+                bd(b.getAvailable()),
+                Instant.now().toString(),
+                bd(b.getDailySpent()),
+                bd(b.getDailyLimit()),
+                bd(b.getTxnLimit()),
+                b.getStatus() != null ? b.getStatus() : "ACTIVE",
+                String.valueOf(ttlSeconds));
+        return applied != null && applied == 1L;
+    }
 
-        redis.opsForHash().putAll(key, Map.of(
-                "posted",     balance.getPosted().toPlainString(),
-                "pending",    balance.getPending().toPlainString(),
-                "available",  balance.getAvailable().toPlainString(),
-                "version",    String.valueOf(balance.getVersion()),
-                "updatedAt",  Instant.now().toString(),
-                "dailySpent", balance.getDailySpent().toPlainString(),
-                "dailyLimit", balance.getDailyLimit().toPlainString(),
-                "txnLimit",   balance.getTxnLimit().toPlainString(),
-                "status",     balance.getStatus()
-        ));
-        redis.expire(key, REDIS_TTL);
+    private void populateRedisOnly(String key, AccountBalance balance) {
+        // Lưu vào Redis dưới dạng Hash (thuận tiện cho CIC Lua script) - có version guard
+        writeRedisGuarded(key, balance, (int) REDIS_TTL.toSeconds());
     }
 
     private void populateBothTiers(String accountId, String key, AccountBalance balance) {
-        l1CacheService.putToL1(accountId, balance);
+        // L2 trước, có version guard: chỉ ghi nếu không hạ cấp bản đang lưu
+        boolean applied = writeRedisGuarded(key, balance, ttlRegistry.getTtl(key));
 
-        RedisTemplate<String,Object> redis = redisRoutingService.current();
-        redis.opsForHash().putAll(key, Map.of(
-                "posted",     balance.getPosted().toPlainString(),
-                "pending",    balance.getPending().toPlainString(),
-                "available",  balance.getAvailable().toPlainString(),
-                "version",    String.valueOf(balance.getVersion()),
-                "updatedAt",  Instant.now().toString(),
-                "dailySpent", balance.getDailySpent().toPlainString(),
-                "dailyLimit", balance.getDailyLimit().toPlainString(),
-                "txnLimit",   balance.getTxnLimit().toPlainString(),
-                "status",     balance.getStatus()
-        ));
-        redis.expire(key, Duration.ofSeconds(ttlRegistry.getTtl(key)));
+        if (applied) {
+            // Cache đã nhận giá trị này → đồng bộ L1 cùng phiên bản
+            l1CacheService.putToL1(accountId, balance);
+        } else {
+            // L2 đã có phiên bản mới hơn → KHÔNG hạ cấp L1 bằng snapshot cũ;
+            // evict để lần đọc kế tiếp nạp lại bản mới nhất từ L2.
+            l1CacheService.evictL1(accountId);
+            log.debug("populate skipped (stale-set) key={} version={}", key, balance.getVersion());
+        }
     }
 
 

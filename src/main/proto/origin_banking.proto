@@ -1,0 +1,33 @@
+syntax = "proto3";
+
+package banking.origin.v1;
+
+option java_package         = "com.banking.origin.grpc.proto";
+option java_outer_classname = "OriginBankingProto";
+option java_multiple_files  = true;
+
+// Origin Banking: cache sidecar (client) gọi sang banking-service (server) để chạm MariaDB.
+service OriginBanking {
+  rpc Load    (LoadRequest)    returns (BalanceRecord);
+  rpc Persist (PersistRequest) returns (PersistResponse);
+}
+
+message BalanceRecord {
+  string account_id  = 1;
+  string posted      = 2;
+  string pending     = 3;
+  string available   = 4;
+  string daily_spent = 5;
+  string daily_limit = 6;
+  string txn_limit   = 7;
+  string status      = 8;
+  int64  version     = 9;
+  string updated_at  = 10;
+}
+
+message LoadRequest    { string account_id = 1; }
+message PersistRequest { BalanceRecord balance = 1; int64 expected_version = 2; }
+message PersistResponse {
+  bool          conflict = 1;     // true nếu optimistic version không khớp
+  BalanceRecord balance  = 2;     // bản ghi sau khi ghi (hoặc bản hiện tại nếu conflict)
+}

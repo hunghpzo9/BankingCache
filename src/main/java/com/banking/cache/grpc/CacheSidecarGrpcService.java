@@ -1,20 +1,22 @@
 package com.banking.cache.grpc;
 
 import com.banking.cache.grpc.proto.*;
-import com.banking.cache.model.AccountBalance;
+import com.banking.cache.model.BusinessDecision;
 import com.banking.cache.model.CacheEntry;
-import com.banking.cache.model.grpc.AccountBalanceGRPC;
 import com.banking.cache.service.CacheService;
 import io.grpc.stub.StreamObserver;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import net.devh.boot.grpc.server.service.GrpcService;
 
+import java.math.BigDecimal;
+
 /**
- * gRPC Server chạy trong Sidecar.
+ * gRPC Server của Cache Sidecar (mặc định port 9090).
  *
- * Mặc định lắng nghe port 9090 (cấu hình trong application.yml).
- * Banking Service gọi vào đây qua localhost:9090 (trong cùng pod/host).
+ * banking-service gọi vào đây cho đường khách hàng: get / cic / write-through / invalidate.
+ * Mọi thao tác chỉ chạm CACHE; khi miss/write, CacheService gọi Origin Banking (gRPC)
+ * để chạm DB ở banking-service.
  */
 @Slf4j
 @GrpcService
@@ -24,148 +26,102 @@ public class CacheSidecarGrpcService extends CacheSidecarGrpc.CacheSidecarImplBa
     private final CacheService cacheService;
 
     // ── GetBalance: 3-tier read ───────────────────────────────────────────────
+    @Override
+    public void getBalance(GetBalanceRequest request, StreamObserver<GetBalanceResponse> obs) {
+        try {
+            CacheEntry<com.banking.cache.model.AccountBalance> entry =
+                    cacheService.getBalance(request.getAccountId());
+            obs.onNext(GetBalanceResponse.newBuilder()
+                    .setBalance(toProto(entry.getValue()))
+                    .setSource(nz(entry.getSource()))
+                    .setLatencyMs(entry.getLatencyMs())
+                    .setCacheKey(nz(entry.getKey()))
+                    .build());
+            obs.onCompleted();
+        } catch (Exception e) {
+            fail(obs, "getBalance", request.getAccountId(), e);
+        }
+    }
 
-    private com.banking.cache.grpc.proto.AccountBalance toProto(AccountBalance b) {
-        return com.banking.cache.grpc.proto.AccountBalance.newBuilder()
-                .setAccountId(b.getAccountId() != null ? b.getAccountId() : "")
-                .setPosted  (b.getPosted()    != null ? b.getPosted().toPlainString()    : "0")
-                .setPending (b.getPending()   != null ? b.getPending().toPlainString()   : "0")
-                .setAvailable(b.getAvailable() != null ? b.getAvailable().toPlainString() : "0")
-                .setVersion (b.getVersion())
+    // ── ComputeInCache: CIC quyết định ALLOW/REJECT ───────────────────────────
+    @Override
+    public void computeInCache(ComputeInCacheRequest request, StreamObserver<ComputeInCacheResponse> obs) {
+        try {
+            BusinessDecision d = cacheService.computeInCache(request.getAccountId(), request.getAmount());
+            obs.onNext(ComputeInCacheResponse.newBuilder()
+                    .setAllowed(d.isAllowed())
+                    .setReason(nz(d.getReason()))
+                    .setRemainingBalance(d.getRemainingBalance() != null
+                            ? d.getRemainingBalance().toPlainString() : "")
+                    .build());
+            obs.onCompleted();
+        } catch (Exception e) {
+            fail(obs, "computeInCache", request.getAccountId(), e);
+        }
+    }
+
+    // ── WriteThrough: DB-first + version-guard ────────────────────────────────
+    @Override
+    public void writeThrough(WriteThroughRequest request, StreamObserver<WriteThroughResponse> obs) {
+        try {
+            com.banking.cache.model.AccountBalance update = com.banking.cache.model.AccountBalance.builder()
+                    .accountId(request.getAccountId())
+                    .posted(dec(request.getPosted()))
+                    .pending(dec(request.getPending()))
+                    .build();
+
+            CacheService.WriteOutcome out = cacheService.writeThroughUpdate(
+                    request.getAccountId(), update, request.getExpectedVersion());
+
+            obs.onNext(WriteThroughResponse.newBuilder()
+                    .setSuccess(!out.dbConflict())
+                    .setResult(out.dbConflict() ? "version_conflict" : "written")
+                    .setVersion(out.balance() != null ? out.balance().getVersion() : 0)
+                    .setAvailable(out.balance() != null && out.balance().getAvailable() != null
+                            ? out.balance().getAvailable().toPlainString() : "")
+                    .setCacheApplied(out.cacheApplied())
+                    .build());
+            obs.onCompleted();
+        } catch (Exception e) {
+            fail(obs, "writeThrough", request.getAccountId(), e);
+        }
+    }
+
+    // ── Invalidate ────────────────────────────────────────────────────────────
+    @Override
+    public void invalidate(InvalidateRequest request, StreamObserver<InvalidateResponse> obs) {
+        try {
+            cacheService.invalidate(request.getAccountId());
+            obs.onNext(InvalidateResponse.newBuilder().setSuccess(true).build());
+            obs.onCompleted();
+        } catch (Exception e) {
+            fail(obs, "invalidate", request.getAccountId(), e);
+        }
+    }
+
+    // ── helpers ───────────────────────────────────────────────────────────────
+
+    private AccountBalance toProto(com.banking.cache.model.AccountBalance b) {
+        return AccountBalance.newBuilder()
+                .setAccountId(nz(b.getAccountId()))
+                .setPosted(plain(b.getPosted()))
+                .setPending(plain(b.getPending()))
+                .setAvailable(plain(b.getAvailable()))
+                .setDailySpent(plain(b.getDailySpent()))
+                .setDailyLimit(plain(b.getDailyLimit()))
+                .setTxnLimit(plain(b.getTxnLimit()))
+                .setStatus(nz(b.getStatus()))
+                .setVersion(b.getVersion())
                 .setUpdatedAt(b.getUpdatedAt() != null ? b.getUpdatedAt().toString() : "")
                 .build();
     }
 
-    @Override
-    public void getBalance(GetBalanceRequest request,
-                           StreamObserver<GetBalanceResponse> responseObserver) {
-        try {
-            CacheEntry<AccountBalance> entry = cacheService.getBalance(request.getAccountId());
-
-            GetBalanceResponse response = GetBalanceResponse.newBuilder()
-                    .setBalance(toProto(entry.getValue()))
-                    .setSource(entry.getSource())
-                    .setLatencyMs(entry.getLatencyMs())
-                    .setCacheKey(entry.getKey())
-                    .build();
-
-            responseObserver.onNext(response);
-            responseObserver.onCompleted();
-
-        } catch (Exception e) {
-            log.error("gRPC getBalance error for accountId={}: {}", request.getAccountId(), e.getMessage());
-            responseObserver.onError(
-                    io.grpc.Status.INTERNAL
-                            .withDescription(e.getMessage())
-                            .asRuntimeException()
-            );
-        }
+    private void fail(StreamObserver<?> obs, String op, String accountId, Exception e) {
+        log.error("gRPC {} error accountId={}: {}", op, accountId, e.getMessage());
+        obs.onError(io.grpc.Status.INTERNAL.withDescription(e.getMessage()).asRuntimeException());
     }
 
-    // ── ComputeBalance: CIC Lua script ────────────────────────────────────────
-
-//    @Override
-//    public void computeBalance(ComputeBalanceRequest request,
-//                               StreamObserver<ComputeBalanceResponse> responseObserver) {
-//        try {
-//            long start = System.currentTimeMillis();
-//            AccountBalance balance = cacheService.computeInCache(request.getAccountId());
-//
-//            ComputeBalanceResponse response = ComputeBalanceResponse.newBuilder()
-//                    .setBalance(toProto(balance))
-//                    .setLatencyMs(System.currentTimeMillis() - start)
-//                    .build();
-//
-//            responseObserver.onNext(response);
-//            responseObserver.onCompleted();
-//
-//        } catch (Exception e) {
-//            log.error("gRPC computeBalance error: {}", e.getMessage());
-//            responseObserver.onError(
-//                    io.grpc.Status.INTERNAL.withDescription(e.getMessage()).asRuntimeException()
-//            );
-//        }
-//    }
-//
-//    // ── UpdateBalance: version-guarded write ──────────────────────────────────
-//
-//    @Override
-//    public void updateBalance(UpdateBalanceRequest request,
-//                              StreamObserver<UpdateBalanceResponse> responseObserver) {
-//        try {
-//            AccountBalance payload = AccountBalance.builder()
-//                    .accountId(request.getAccountId())
-//                    .posted(new java.math.BigDecimal(request.getPosted()))
-//                    .pending(new java.math.BigDecimal(request.getPending()))
-//                    .version(request.getVersion())
-//                    .build();
-//
-//            boolean success = cacheService.updateBalance(request.getAccountId(), payload);
-//
-//            UpdateBalanceResponse response = UpdateBalanceResponse.newBuilder()
-//                    .setSuccess(success)
-//                    .setMessage(success ? "updated" : "version_conflict")
-//                    .setVersion(request.getVersion() + (success ? 1 : 0))
-//                    .build();
-//
-//            responseObserver.onNext(response);
-//            responseObserver.onCompleted();
-//
-//        } catch (Exception e) {
-//            log.error("gRPC updateBalance error: {}", e.getMessage());
-//            responseObserver.onError(
-//                    io.grpc.Status.INTERNAL.withDescription(e.getMessage()).asRuntimeException()
-//            );
-//        }
-//    }
-//
-//    // ── Invalidate ────────────────────────────────────────────────────────────
-//
-//    @Override
-//    public void invalidate(InvalidateRequest request,
-//                           StreamObserver<InvalidateResponse> responseObserver) {
-//        try {
-//            cacheService.invalidate(request.getAccountId());
-//            responseObserver.onNext(InvalidateResponse.newBuilder().setSuccess(true).build());
-//            responseObserver.onCompleted();
-//        } catch (Exception e) {
-//            log.error("gRPC invalidate error: {}", e.getMessage());
-//            responseObserver.onError(
-//                    io.grpc.Status.INTERNAL.withDescription(e.getMessage()).asRuntimeException()
-//            );
-//        }
-//    }
-//
-//    // ── BatchGetBalance: pipeline nhiều account ───────────────────────────────
-//
-//    @Override
-//    public void batchGetBalance(BatchGetBalanceRequest request,
-//                                StreamObserver<BatchGetBalanceResponse> responseObserver) {
-//        try {
-//            List<GetBalanceResponse> results = new ArrayList<>();
-//
-//            // Virtual threads → mỗi account ID chạy song song
-//            request.getAccountIdsList().parallelStream().forEach(accountId -> {
-//                CacheEntry<AccountBalance> entry = cacheService.getBalance(accountId);
-//                synchronized (results) {
-//                    results.add(GetBalanceResponse.newBuilder()
-//                            .setBalance(toProto(entry.getValue()))
-//                            .setSource(entry.getSource())
-//                            .setLatencyMs(entry.getLatencyMs())
-//                            .build());
-//                }
-//            });
-//
-//            responseObserver.onNext(
-//                    BatchGetBalanceResponse.newBuilder().addAllResults(results).build()
-//            );
-//            responseObserver.onCompleted();
-//
-//        } catch (Exception e) {
-//            log.error("gRPC batchGetBalance error: {}", e.getMessage());
-//            responseObserver.onError(
-//                    io.grpc.Status.INTERNAL.withDescription(e.getMessage()).asRuntimeException()
-//            );
-//        }
-//    }
+    private static String nz(String s)        { return s != null ? s : ""; }
+    private static String plain(BigDecimal v) { return v != null ? v.toPlainString() : ""; }
+    private static BigDecimal dec(String s)   { return (s == null || s.isEmpty()) ? null : new BigDecimal(s); }
 }
